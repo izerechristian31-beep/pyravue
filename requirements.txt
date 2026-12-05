@@ -1,0 +1,7 @@
+PySide6-Essentials
+qasync
+aiohttp
+zeroconf
+pytest
+pytest-asyncio
+httpx

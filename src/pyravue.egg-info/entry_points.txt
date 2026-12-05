@@ -1,0 +1,2 @@
+[console_scripts]
+pyravue = pyravue.main:main

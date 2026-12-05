@@ -1,0 +1,21 @@
+Metadata-Version: 2.4
+Name: pyravue
+Version: 0.1.0
+Summary: PYRAVUE: Intelligent offline video ecosystem
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: PySide6
+Requires-Dist: qasync
+Requires-Dist: aiohttp
+Requires-Dist: zeroconf
+Requires-Dist: httpx
+
+# PYRAVUE
+Intelligent offline video ecosystem.
+
+## Stage 1: Foundation
+- SQLite Database
+- Authentication (PBKDF2)
+- Configuration
+- PySide6 + qasync UI
+- Unit Tests
