@@ -136,6 +136,12 @@ class TransfersPage(Page):
         self._filter = "All"
         self._transfers: list[dict] = []
 
+        compare = QPushButton("Compare sources")
+        compare.setProperty("variant", "outline")
+        compare.setIcon(theme.icon("activity", theme.P.text_muted, 15))
+        compare.clicked.connect(self._compare_all)
+        self.add_action(compare)
+
         self.add_action(badge("SHA-256 + resume", "violet"))
 
         stats = QHBoxLayout()
@@ -249,6 +255,33 @@ class TransfersPage(Page):
             actions: list[tuple[str, str, Callable[[], None]]] = [
                 ("Details", "ghost", lambda _=False, t=transfer: self._details(t))
             ]
+            if status in {"downloading", "verifying"}:
+                actions.insert(
+                    0,
+                    (
+                        "Pause",
+                        "outline",
+                        lambda _=False, t=transfer: self._pause(t),
+                    ),
+                )
+            if status in {"interrupted", "failed", "integrity_failed", "queued"}:
+                actions.insert(
+                    0,
+                    (
+                        "Resume",
+                        "primary",
+                        lambda _=False, t=transfer: self._resume(t),
+                    ),
+                )
+            if status in {"failed", "integrity_failed", "interrupted"}:
+                actions.insert(
+                    1,
+                    (
+                        "Best source",
+                        "ghost",
+                        lambda _=False, t=transfer: self._find_source(t),
+                    ),
+                )
             path = str(transfer.get("local_path") or "")
             if path and os.path.isfile(path):
                 actions.insert(
@@ -268,6 +301,116 @@ class TransfersPage(Page):
                     )
                 )
             self.list_layout.addWidget(TransferCard(transfer, actions=actions))
+
+    def _pause(self, transfer: dict) -> None:
+        try:
+            requested = self.manager.pause_transfer(int(transfer["id"]))
+        except Exception as exc:  # noqa: BLE001
+            show_toast(self, f"Could not pause transfer: {exc}", "red")
+            return
+        if requested:
+            show_toast(
+                self,
+                "Pause requested — the .part file is retained for resume",
+                "amber",
+            )
+            self.refresh()
+        else:
+            show_toast(
+                self,
+                "That transfer is not active in this session; nothing to pause",
+                "amber",
+            )
+
+    def _resume(self, transfer: dict) -> None:
+        try:
+            transfer_id = int(transfer["id"])
+        except (KeyError, TypeError, ValueError):
+            return
+        show_toast(self, "Resuming from the retained .part file…", "blue")
+
+        async def job():
+            return await self.manager.resume_transfer(transfer_id)
+
+        def failed(exc: Exception) -> None:
+            show_toast(self, f"Resume failed: {exc}", "red")
+            self.refresh()
+
+        task = run_async(job(), on_error=failed)
+        if task is None:
+            show_toast(self, "Resume needs the application event loop", "amber")
+            return
+        task.add_done_callback(self._resume_finished)
+
+    def _resume_finished(self, finished) -> None:
+        try:
+            result = finished.result()
+        except Exception:  # noqa: BLE001 - reported by run_async
+            self.refresh()
+            return
+        path = getattr(result, "path", None)
+        if path:
+            show_toast(self, f"Resumed and verified {os.path.basename(path)}", "green")
+        self.refresh()
+
+    def _find_source(self, transfer: dict) -> None:
+        title = str(transfer.get("filename") or transfer.get("title") or "")
+        show_toast(self, "Measuring trusted devices for a matching source…", "blue")
+
+        async def job():
+            return await self.manager.find_sources(title)
+
+        def failed(exc: Exception) -> None:
+            show_toast(self, f"Source comparison failed: {exc}", "red")
+
+        task = run_async(job(), on_error=failed)
+        if task is None:
+            show_toast(self, "Source comparison needs the application event loop", "amber")
+            return
+        task.add_done_callback(self._sources_finished)
+
+    def _compare_all(self) -> None:
+        show_toast(self, "Comparing all trusted devices…", "blue")
+
+        async def job():
+            return await self.manager.find_sources("")
+
+        def failed(exc: Exception) -> None:
+            show_toast(self, f"Source comparison failed: {exc}", "red")
+
+        task = run_async(job(), on_error=failed)
+        if task is None:
+            show_toast(self, "Source comparison needs the application event loop", "amber")
+            return
+        task.add_done_callback(self._sources_finished)
+
+    def _sources_finished(self, finished) -> None:
+        try:
+            sources = finished.result()
+        except Exception:  # noqa: BLE001 - reported by run_async
+            return
+        measured = [
+            source
+            for source in sources
+            if source.get("latency_ms") is not None and source.get("matched", True)
+        ]
+        if measured:
+            fastest = measured[0]
+            show_toast(
+                self,
+                f"Fastest measured source: {fastest.get('device_name')} "
+                f"({float(fastest['latency_ms']):.0f} ms, "
+                f"{int(fastest.get('match_count') or 0)} match(es))",
+                "green",
+            )
+        elif sources:
+            show_toast(
+                self,
+                "No trusted device answered with a matching shareable title",
+                "amber",
+            )
+        else:
+            show_toast(self, "No trusted devices to compare", "amber")
 
     def _details(self, transfer: dict) -> None:
         TransferDetailsDialog(transfer, self.window()).exec()

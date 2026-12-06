@@ -11,7 +11,9 @@ from typing import Optional
 
 from aiohttp import web
 
+from ..core.audit import AuditLog
 from ..core.library import VideoLibrary
+from ..core.permissions import DevicePermissionStore
 from ..core.trust import TrustStore
 from .errors import PairingError, RangeError
 from .pairing import PairingManager
@@ -39,6 +41,8 @@ class PeerServer:
         library: VideoLibrary,
         trust: TrustStore,
         pairing: Optional[PairingManager] = None,
+        permissions: Optional[DevicePermissionStore] = None,
+        audit: Optional[AuditLog] = None,
         # Safe default: never bind every interface unless the caller explicitly
         # asks for it. ``NetworkManager`` supplies the detected LAN address.
         host: str = "127.0.0.1",
@@ -50,6 +54,8 @@ class PeerServer:
         self.library = library
         self.trust = trust
         self.pairing = pairing or PairingManager(trust)
+        self.permissions = permissions
+        self.audit = audit
         self.host = host
         self.port = int(port)
         self.advertise_host = advertise_host
@@ -219,7 +225,7 @@ class PeerServer:
     # ------------------------------------------------------------------
     # Authenticated peer API
     # ------------------------------------------------------------------
-    def _authenticate(self, request: web.Request) -> str:
+    def _authenticate(self, request: web.Request, scope: Optional[str] = None) -> str:
         device_id = request.headers.get(DEVICE_HEADER, "").strip()
         authorization = request.headers.get("Authorization", "")
         token = ""
@@ -227,22 +233,39 @@ class PeerServer:
             token = authorization[len(AUTH_SCHEME) + 1 :].strip()
 
         allowed, reason = self.trust.authenticate(device_id, token)
-        if allowed:
-            return device_id
-        if reason == "pending":
-            raise web.HTTPForbidden(text="Device is awaiting local approval")
-        raise web.HTTPUnauthorized(
-            text="Unknown device or invalid token",
-            headers={"WWW-Authenticate": f'{AUTH_SCHEME} realm="pyravue"'},
-        )
+        if not allowed:
+            if reason == "pending":
+                raise web.HTTPForbidden(text="Device is awaiting local approval")
+            raise web.HTTPUnauthorized(
+                text="Unknown device or invalid token",
+                headers={"WWW-Authenticate": f'{AUTH_SCHEME} realm="pyravue"'},
+            )
+
+        # A paired device still has to be granted the specific scope. The
+        # permission store's safe defaults allow browse/download so devices
+        # paired before this layer existed keep working.
+        if (
+            scope is not None
+            and self.permissions is not None
+            and not self.permissions.allowed(device_id, scope)
+        ):
+            if self.audit is not None:
+                self.audit.record(
+                    "permissions",
+                    "Permission denied",
+                    f"{device_id} requested '{scope}' but the owner has disabled it",
+                    "warning",
+                )
+            raise web.HTTPForbidden(text=f"Permission '{scope}' is disabled for this device")
+        return device_id
 
     async def handle_videos(self, request: web.Request) -> web.Response:
-        self._authenticate(request)
+        self._authenticate(request, scope="browse")
         videos = await asyncio.to_thread(self.library.public_shareable_videos)
         return web.json_response({"videos": videos})
 
     async def handle_download(self, request: web.Request) -> web.StreamResponse:
-        self._authenticate(request)
+        device_id = self._authenticate(request, scope="download")
         try:
             video_id = int(request.match_info["video_id"])
         except (KeyError, ValueError):
@@ -320,4 +343,12 @@ class PeerServer:
             except ConnectionResetError:
                 return response
         await response.write_eof()
+        if self.audit is not None:
+            self.audit.record(
+                "transfer",
+                "Served shareable file",
+                f"{video.get('title') or video_id} · {length} bytes · "
+                f"range {start}-{end} to {device_id}",
+                "info",
+            )
         return response

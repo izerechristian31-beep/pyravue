@@ -13,8 +13,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSlider,
@@ -22,9 +24,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.subtitles import SubtitleCue, cue_at
 from ..network.manager import NetworkManager
 from . import theme
-from .user_state import record_continue, toggle_watchlist
+from .user_state import load_preference, record_continue, save_preference, toggle_watchlist
 from .widgets import (
     Card,
     IconTile,
@@ -103,6 +106,9 @@ class PlayerDialog(QDialog):
         self._last_saved = 0.0
         self._duration_ms = int(float(video.get("duration_sec") or 0) * 1000)
         self._position_ms = 0
+        self._subtitle_cues: list[SubtitleCue] = []
+        self._subtitle_track_id: Optional[int] = None
+        self._subtitle_label_text = ""
 
         self.setWindowTitle("PYRAVUE Cinema")
         self.resize(1180, 760)
@@ -147,6 +153,11 @@ class PlayerDialog(QDialog):
         self.surface_holder.setContentsMargins(0, 0, 0, 0)
         left.addLayout(self.surface_holder, 1)
 
+        video_container = QWidget()
+        self._video_grid = QGridLayout(video_container)
+        self._video_grid.setContentsMargins(0, 0, 0, 0)
+        self._video_grid.setSpacing(0)
+
         if MULTIMEDIA_AVAILABLE:
             self._video_widget = QVideoWidget()
             self._video_widget.setMinimumHeight(380)
@@ -154,9 +165,30 @@ class PlayerDialog(QDialog):
                 "QVideoWidget { background: #060A14; border: 1px solid #1B2742;"
                 " border-radius: 16px; }"
             )
-            self.surface_holder.addWidget(self._video_widget)
+            self._video_grid.addWidget(self._video_widget, 0, 0)
         else:
-            self.surface_holder.addWidget(PlayerSurface(self.video))
+            self._video_grid.addWidget(PlayerSurface(self.video), 0, 0)
+
+        # Subtitle overlay is stacked in the same grid cell as the video so it
+        # renders above the picture without intercepting mouse input.
+        self.subtitle_overlay = QLabel(video_container)
+        self.subtitle_overlay.setAlignment(
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
+        )
+        self.subtitle_overlay.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        self.subtitle_overlay.setWordWrap(True)
+        self.subtitle_overlay.setContentsMargins(24, 0, 24, 28)
+        self.subtitle_overlay.setStyleSheet(
+            "background: transparent; color: #FFFFFF; font-weight: 600;"
+        )
+        self.subtitle_overlay.setText("")
+        self._video_grid.addWidget(
+            self.subtitle_overlay, 0, 0, Qt.AlignmentFlag.AlignBottom
+        )
+        self._apply_subtitle_style()
+        self.surface_holder.addWidget(video_container, 1)
 
         self.engine_notice = QLabel(
             "Playback engine not installed. PYRAVUE can open this file in your "
@@ -205,11 +237,13 @@ class PlayerDialog(QDialog):
         self.speed.setEnabled(MULTIMEDIA_AVAILABLE)
         controls.addWidget(self.speed)
 
-        subtitles = QPushButton("Subtitles")
-        subtitles.setProperty("variant", "ghost")
-        subtitles.setEnabled(False)
-        subtitles.setToolTip("Subtitle track selection is part of Stage 3.")
-        controls.addWidget(subtitles)
+        self.subtitles_button = QPushButton("Subtitles")
+        self.subtitles_button.setProperty("variant", "ghost")
+        self.subtitles_button.setToolTip(
+            "Import local SRT/WebVTT subtitles, choose a track, or adjust timing and size."
+        )
+        self.subtitles_button.clicked.connect(self._show_subtitle_menu)
+        controls.addWidget(self.subtitles_button)
 
         fullscreen = icon_button("monitor", tooltip="Fullscreen")
         fullscreen.clicked.connect(self._toggle_fullscreen)
@@ -313,12 +347,25 @@ class PlayerDialog(QDialog):
         self.speed.currentTextChanged.connect(self._on_speed)
         self._player.play()
         self._progress_timer.start()
+        self._autoload_subtitle()
+
+    def _autoload_subtitle(self) -> None:
+        video_id = self._video_id()
+        if not video_id:
+            return
+        try:
+            tracks = self.manager.subtitles.list_for(video_id)
+        except Exception:  # noqa: BLE001
+            return
+        if tracks:
+            self._select_subtitle(int(tracks[0].get("id") or 0))
 
     def _on_position(self, position: int) -> None:
         self._position_ms = position
         if self._duration_ms > 0:
             self.timeline.setValue(int(position / self._duration_ms * 1000))
         self.position_label.setText(self._format_ms(position))
+        self._update_subtitle(position)
 
     def _on_duration(self, duration: int) -> None:
         self._duration_ms = duration
@@ -340,6 +387,204 @@ class PlayerDialog(QDialog):
             rate = 1.0
         if self._player is not None:
             self._player.setPlaybackRate(rate)
+
+    # ------------------------------------------------------------------
+    # Local subtitles
+    # ------------------------------------------------------------------
+    def _video_id(self) -> int:
+        try:
+            return int(self.video.get("id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _subtitle_delay_ms(self) -> int:
+        try:
+            return int(load_preference(self.manager.config, "subtitle_delay_ms", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _apply_subtitle_style(self) -> None:
+        try:
+            size = int(load_preference(self.manager.config, "subtitle_size", 22) or 22)
+        except (TypeError, ValueError):
+            size = 22
+        size = max(12, min(56, size))
+        self.subtitle_overlay.setStyleSheet(
+            "background: rgba(5, 8, 17, 0.55); color: #FFFFFF; font-weight: 600;"
+            f" border-radius: 8px; padding: 3px 12px; font-size: {size}px;"
+        )
+
+    def _show_subtitle_menu(self) -> None:
+        menu = QMenu(self)
+        video_id = self._video_id()
+        tracks: list[dict] = []
+        if video_id:
+            try:
+                tracks = self.manager.subtitles.list_for(video_id)
+            except Exception as exc:  # noqa: BLE001
+                tracks = []
+                self._toast(f"Could not read subtitle tracks: {exc}", "red")
+        if tracks:
+            header = menu.addAction("Subtitle track")
+            header.setEnabled(False)
+            off = menu.addAction("Off")
+            off.setCheckable(True)
+            off.setChecked(self._subtitle_track_id is None)
+            off.triggered.connect(self._disable_subtitles)
+            for track in tracks:
+                track_id = int(track.get("id") or 0)
+                label_text = str(track.get("label") or f"Track {track_id}")
+                language = str(track.get("language") or "").upper()
+                text = f"{label_text} ({language})" if language else label_text
+                action = menu.addAction(text)
+                action.setCheckable(True)
+                action.setChecked(self._subtitle_track_id == track_id)
+                action.triggered.connect(
+                    lambda _=False, tid=track_id: self._select_subtitle(tid)
+                )
+        else:
+            empty = menu.addAction("No subtitle tracks imported yet")
+            empty.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Import subtitle file…", self._import_subtitles)
+        manage = menu.addAction("Open subtitle manager")
+        manage.triggered.connect(self._open_subtitle_manager)
+        menu.addSeparator()
+
+        delay = self._subtitle_delay_ms()
+        timing = menu.addAction(f"Timing delay: {delay:+d} ms")
+        timing.setEnabled(False)
+        menu.addAction("Delay +100 ms", lambda: self._nudge_delay(100))
+        menu.addAction("Delay −100 ms", lambda: self._nudge_delay(-100))
+        menu.addAction("Reset delay", lambda: self._set_delay(0))
+        menu.addSeparator()
+        size_menu = menu.addMenu("Subtitle size")
+        for text, value in (
+            ("Small", 16),
+            ("Medium", 22),
+            ("Large", 30),
+            ("Extra large", 40),
+        ):
+            action = size_menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(int(
+                load_preference(self.manager.config, "subtitle_size", 22) or 22
+            ) == value)
+            action.triggered.connect(
+                lambda _=False, size=value: self._set_subtitle_size(size)
+            )
+        menu.exec(
+            self.subtitles_button.mapToGlobal(
+                self.subtitles_button.rect().bottomLeft()
+            )
+        )
+
+    def _select_subtitle(self, track_id: int) -> None:
+        try:
+            cues = self.manager.subtitles.load(track_id)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self,
+                "Subtitle unavailable",
+                f"Could not load that subtitle file:\n\n{exc}",
+            )
+            return
+        self._subtitle_track_id = track_id
+        self._subtitle_cues = cues
+        self._subtitle_label_text = ""
+        self.subtitle_overlay.setText("")
+        self._update_subtitle(self._position_ms)
+        self._toast(f"Subtitles loaded · {len(cues)} cue(s)", "green")
+
+    def _disable_subtitles(self) -> None:
+        self._subtitle_track_id = None
+        self._subtitle_cues = []
+        self._subtitle_label_text = ""
+        self.subtitle_overlay.setText("")
+
+    def _import_subtitles(self) -> None:
+        video_id = self._video_id()
+        if not video_id:
+            QMessageBox.information(
+                self,
+                "Add this video to the library first",
+                "Subtitles are attached to a catalogued local video. Import this file "
+                "in My Library, then reopen the player.",
+            )
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Import subtitle files",
+            os.path.expanduser("~"),
+            "Subtitle files (*.srt *.vtt);;All files (*)",
+        )
+        if not paths:
+            return
+        imported = 0
+        last_id: Optional[int] = None
+        errors: list[str] = []
+        for path in paths:
+            try:
+                last_id = self.manager.subtitles.import_file(video_id, path)
+                imported += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{os.path.basename(path)}: {exc}")
+        if imported:
+            try:
+                self.manager.audit.record(
+                    "subtitles",
+                    "Subtitle track(s) imported",
+                    f"{imported} file(s) for video {video_id}",
+                    "success",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if last_id is not None:
+                self._select_subtitle(last_id)
+            self._toast(f"Imported {imported} subtitle track(s)", "green")
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Some subtitles could not be imported",
+                "\n".join(errors),
+            )
+
+    def _nudge_delay(self, delta: int) -> None:
+        self._set_delay(self._subtitle_delay_ms() + delta)
+
+    def _set_delay(self, value: int) -> None:
+        value = max(-10000, min(10000, int(value)))
+        save_preference(self.manager.config, "subtitle_delay_ms", value)
+        self._update_subtitle(self._position_ms)
+        self._toast(f"Subtitle delay {value:+d} ms", "gray")
+
+    def _set_subtitle_size(self, size: int) -> None:
+        save_preference(self.manager.config, "subtitle_size", int(size))
+        self._apply_subtitle_style()
+        self._toast(f"Subtitle size set to {size}px", "gray")
+
+    def _open_subtitle_manager(self) -> None:
+        window = self.parent()
+        go = getattr(window, "go_to", None)
+        if callable(go):
+            go("subtitles")
+
+    def _update_subtitle(self, position_ms: int) -> None:
+        if not self._subtitle_cues:
+            if self.subtitle_overlay.text():
+                self.subtitle_overlay.setText("")
+            return
+        seconds = position_ms / 1000.0 - self._subtitle_delay_ms() / 1000.0
+        text = cue_at(self._subtitle_cues, seconds) or ""
+        if text != self._subtitle_label_text:
+            self._subtitle_label_text = text
+            self.subtitle_overlay.setText(text)
+
+    def _toast(self, message: str, tone: str = "blue") -> None:
+        parent = self.parent()
+        show = getattr(parent, "show_toast", None)
+        if callable(show):
+            show(message, tone)
 
     @staticmethod
     def _format_ms(value: int) -> str:

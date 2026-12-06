@@ -57,6 +57,7 @@ CATEGORIES = [
     ("Playback", "play"),
     ("Subtitles", "list"),
     ("Network", "network"),
+    ("Offline & Recovery", "refresh"),
     ("Trusted Devices", "shield"),
     ("Storage", "storage"),
     ("Privacy & Security", "lock"),
@@ -105,6 +106,7 @@ class SettingsPage(Page):
         self._build_playback()
         self._build_subtitles()
         self._build_network()
+        self._build_offline()
         self._build_trusted()
         self._build_storage()
         self._build_privacy()
@@ -421,35 +423,84 @@ class SettingsPage(Page):
         show_toast(self, "Playback preferences saved", "green")
 
     def _build_subtitles(self) -> None:
-        layout, _ = self._panel("Subtitles", "Subtitle preferences. External subtitle loading arrives in a later stage.")
-        self.subtitle_size = QSpinBox()
-        self.subtitle_size.setRange(10, 48)
-        self.subtitle_size.setValue(int(load_preference(self.manager.config, "subtitle_size", 18)))
-        self.subtitle_size.setSuffix(" pt")
+        layout, _ = self._panel(
+            "Subtitles",
+            "Appearance and timing for SRT/WebVTT files you import from this computer. "
+            "PYRAVUE never fetches subtitles from third-party services.",
+        )
+        self.subtitle_size = QComboBox()
+        for text, value in (
+            ("Small (16 px)", 16),
+            ("Medium (22 px)", 22),
+            ("Large (30 px)", 30),
+            ("Extra large (40 px)", 40),
+        ):
+            self.subtitle_size.addItem(text, value)
+        saved_size = int(load_preference(self.manager.config, "subtitle_size", 22) or 22)
+        for index in range(self.subtitle_size.count()):
+            if int(self.subtitle_size.itemData(index)) == saved_size:
+                self.subtitle_size.setCurrentIndex(index)
+                break
         layout.addWidget(
-            self._row("Font size", "Preferred subtitle size for the cinema player.", self.subtitle_size)
+            self._row(
+                "Overlay size",
+                "Applied by the cinema player to the subtitle overlay.",
+                self.subtitle_size,
+            )
         )
         self.subtitle_delay = QSpinBox()
-        self.subtitle_delay.setRange(-10, 10)
-        self.subtitle_delay.setValue(int(load_preference(self.manager.config, "subtitle_delay", 0)))
-        self.subtitle_delay.setSuffix(" s")
+        self.subtitle_delay.setRange(-10000, 10000)
+        self.subtitle_delay.setSingleStep(100)
+        self.subtitle_delay.setSuffix(" ms")
+        self.subtitle_delay.setValue(
+            int(load_preference(self.manager.config, "subtitle_delay_ms", 0) or 0)
+        )
         layout.addWidget(
-            self._row("Default delay", "Positive values show subtitles later.", self.subtitle_delay)
+            self._row(
+                "Default timing delay",
+                "Positive values show subtitles later; negative values show them earlier.",
+                self.subtitle_delay,
+            )
+        )
+        manager_button = QPushButton("Open subtitle manager")
+        manager_button.setProperty("variant", "outline")
+        manager_button.clicked.connect(lambda: self._go("subtitles"))
+        layout.addWidget(
+            self._row(
+                "Imported tracks",
+                "Import files, preview parsed cues, and remove tracks in the Subtitles page.",
+                manager_button,
+            )
         )
         layout.addWidget(
             self._row(
                 "Subtitle formats",
-                "SRT, VTT and ASS will be supported by the playback engine when available.",
-                badge("Planned", "amber"),
+                "SRT and WebVTT are parsed locally. Files stay where they are; only their "
+                "path and metadata are stored.",
+                badge("SRT + VTT", "green"),
             )
         )
         layout.addLayout(self._align(self._save_button(self._save_subtitles)))
         layout.addStretch(1)
 
     def _save_subtitles(self) -> None:
-        save_preference(self.manager.config, "subtitle_size", int(self.subtitle_size.value()))
-        save_preference(self.manager.config, "subtitle_delay", int(self.subtitle_delay.value()))
+        size = self.subtitle_size.currentData()
+        save_preference(
+            self.manager.config,
+            "subtitle_size",
+            int(size) if size is not None else 22,
+        )
+        save_preference(
+            self.manager.config,
+            "subtitle_delay_ms",
+            int(self.subtitle_delay.value()),
+        )
         show_toast(self, "Subtitle preferences saved", "green")
+
+    def _go(self, key: str) -> None:
+        go = getattr(self.window(), "go_to", None)
+        if callable(go):
+            go(key)
 
     def _build_network(self) -> None:
         layout, _ = self._panel(
@@ -522,6 +573,110 @@ class SettingsPage(Page):
             "discovery_enabled", "1" if self.discovery_toggle.isChecked() else "0"
         )
         show_toast(self, "Network settings saved — restart PYRAVUE to apply", "amber")
+
+    def _build_offline(self) -> None:
+        layout, _ = self._panel(
+            "Offline & Recovery",
+            "Local-first behaviour and manual recovery. Recovery only acts on this "
+            "computer's peer service; it never reboots routers or changes firewall rules.",
+        )
+        self.offline_toggle = ToggleSwitch()
+        self.offline_toggle.setChecked(self.manager.offline.enabled())
+        self.offline_toggle.toggled.connect(self._save_offline)
+        layout.addWidget(
+            self._row(
+                "Offline-first mode",
+                "Blocks remote libraries, source comparison and new downloads. Local "
+                "playback, subtitles, integrity scans and the library keep working.",
+                self.offline_toggle,
+            )
+        )
+        self.auto_recovery_toggle = ToggleSwitch()
+        self.auto_recovery_toggle.setChecked(self.manager.offline.auto_recovery())
+        self.auto_recovery_toggle.toggled.connect(self._save_auto_recovery)
+        layout.addWidget(
+            self._row(
+                "Automatic recovery preference",
+                "A saved preference for retry flows. PYRAVUE never restarts the peer "
+                "service in the background without your action.",
+                self.auto_recovery_toggle,
+            )
+        )
+
+        status = Card()
+        status_layout = QVBoxLayout(status)
+        status_layout.setContentsMargins(17, 15, 17, 15)
+        status_layout.setSpacing(9)
+        status_layout.addWidget(label("Current session", "h3"))
+        address = (
+            f"{self.manager.server.advertise_host or self.manager.bind_host}:{self.manager.port}"
+            if self.manager.started
+            else "peer server stopped"
+        )
+        for caption, value, tone in (
+            ("Offline-first", "ON" if self.manager.offline.enabled() else "OFF", "amber" if self.manager.offline.enabled() else "green"),
+            ("Peer service", address, "green" if self.manager.started else "red"),
+            ("Offline queue", f"{self.manager.offline.counts().get('queued', 0)} queued", "blue"),
+        ):
+            row = QHBoxLayout()
+            row.setSpacing(9)
+            row.addWidget(StatusDot(tone))
+            row.addWidget(label(caption, "muted"))
+            row.addStretch(1)
+            row.addWidget(label(value, "body"))
+            status_layout.addLayout(row)
+        layout.addWidget(status)
+
+        links = QHBoxLayout()
+        links.setSpacing(8)
+        recovery = QPushButton("Open recovery & queue")
+        recovery.setProperty("variant", "outline")
+        recovery.clicked.connect(lambda: self._go("recovery"))
+        links.addWidget(recovery)
+        integrity = QPushButton("Storage integrity")
+        integrity.setProperty("variant", "outline")
+        integrity.clicked.connect(lambda: self._go("integrity"))
+        links.addWidget(integrity)
+        permissions = QPushButton("Device permissions")
+        permissions.setProperty("variant", "outline")
+        permissions.clicked.connect(lambda: self._go("permissions"))
+        links.addWidget(permissions)
+        links.addStretch(1)
+        layout.addLayout(links)
+        layout.addStretch(1)
+
+    def _save_offline(self, checked: bool) -> None:
+        self.manager.offline.set_enabled(bool(checked))
+        try:
+            self.manager.audit.record(
+                "offline",
+                "Offline-first mode changed",
+                "enabled" if checked else "disabled",
+                "info",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        window = self.window()
+        banner = getattr(window, "_refresh_offline_banner", None)
+        if callable(banner):
+            banner()
+        show_toast(
+            self,
+            "Offline-first mode ON — remote actions are blocked"
+            if checked
+            else "Offline-first mode OFF — LAN actions are available",
+            "amber" if checked else "green",
+        )
+
+    def _save_auto_recovery(self, checked: bool) -> None:
+        self.manager.offline.set_auto_recovery(bool(checked))
+        show_toast(
+            self,
+            "Automatic recovery preference saved"
+            if checked
+            else "Automatic recovery preference disabled",
+            "gray",
+        )
 
     def _build_trusted(self) -> None:
         layout, _ = self._panel(
@@ -750,9 +905,13 @@ class SettingsPage(Page):
         values_layout.addWidget(label("What is implemented", "h3"))
         for text in (
             "Local accounts and a persistent SQLite library",
-            "Authenticated LAN peer server with explicit PIN pairing",
+            "Authenticated LAN peer server with explicit PIN pairing and per-device scopes",
             "Shareable-only remote libraries, resumable downloads and SHA-256 verification",
             "Local watchlist, resume points, watch progress and transfer history",
+            "Local SRT/WebVTT subtitle import with overlay, timing and size controls",
+            "Smart Search and the PYRAVUE Assistant, both deterministic local rule engines",
+            "Storage integrity scans, offline-first queueing and manual network recovery",
+            "Smart Source Switching ranked only from measured peer responses",
             "A transparent rule-based Brain, network diagnostics and storage measurements",
         ):
             row = QHBoxLayout()
@@ -761,11 +920,11 @@ class SettingsPage(Page):
             row.addWidget(label(text, "muted", wrap=True), 1)
             values_layout.addLayout(row)
         values_layout.addWidget(divider())
-        values_layout.addWidget(label("Planned", "h3"))
+        values_layout.addWidget(label("Roadmap (not implemented)", "h3"))
         for text in (
             "Cross-device playback synchronisation and remote transport controls",
-            "Subtitle track loading and preference application",
             "Provider catalogue sync for legitimate public-domain sources",
+            "Application-layer encrypted transfers (current transport is authenticated HTTP)",
         ):
             row = QHBoxLayout()
             row.setSpacing(8)

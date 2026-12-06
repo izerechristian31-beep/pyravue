@@ -236,13 +236,21 @@ class SectionHeader(QWidget):
         layout.setSpacing(12)
         text_layout = QVBoxLayout()
         text_layout.setSpacing(3)
-        text_layout.addWidget(label(title, "h2"))
-        if subtitle:
-            text_layout.addWidget(label(subtitle, "muted"))
+        self.title_label = label(title, "h2")
+        text_layout.addWidget(self.title_label)
+        self.subtitle_label = label(subtitle, "muted") if subtitle else None
+        if self.subtitle_label is not None:
+            text_layout.addWidget(self.subtitle_label)
         layout.addLayout(text_layout)
         layout.addStretch(1)
         if action is not None:
             layout.addWidget(action, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_subtitle(self, text: str) -> None:
+        if self.subtitle_label is None:
+            return
+        self.subtitle_label.setText(text)
+        self.subtitle_label.setVisible(bool(text))
 
 
 class StatCard(Card):
@@ -322,6 +330,117 @@ class EmptyState(QFrame):
 
     def set_body(self, text: str) -> None:
         self.body_label.setText(text)
+
+
+class LoadingState(QFrame):
+    """Consistent in-page loading surface with optional detail text."""
+
+    def __init__(
+        self,
+        title: str = "Loading…",
+        body: str = "",
+        *,
+        compact: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setProperty("card", "soft")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 28 if compact else 34, 28, 28 if compact else 34)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spinner = QProgressBar()
+        self.spinner.setRange(0, 0)
+        self.spinner.setTextVisible(False)
+        self.spinner.setFixedWidth(190)
+        layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.title_label = label(title, "h2")
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.title_label)
+        self.body_label = label(body, "muted", wrap=True)
+        self.body_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body_label.setMaximumWidth(520)
+        self.body_label.setVisible(bool(body))
+        layout.addWidget(self.body_label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def set_text(self, title: str, body: str = "") -> None:
+        self.title_label.setText(title)
+        self.body_label.setText(body)
+        self.body_label.setVisible(bool(body))
+
+
+class ErrorState(QFrame):
+    """Consistent error surface with a retry action."""
+
+    def __init__(
+        self,
+        title: str,
+        body: str,
+        *,
+        action_text: str = "Try again",
+        on_action: Optional[Callable[[], None]] = None,
+        tone: str = P.red,
+        compact: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setProperty("card", "soft")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 28 if compact else 34, 28, 28 if compact else 34)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(IconTile("info", color=tone, size=48), 0, Qt.AlignmentFlag.AlignHCenter)
+        self.title_label = label(title, "h2")
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.title_label)
+        self.body_label = label(body, "muted", wrap=True)
+        self.body_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body_label.setMaximumWidth(540)
+        layout.addWidget(self.body_label, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.action = QPushButton(action_text)
+        self.action.setProperty("variant", "outline")
+        self.action.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.action.setVisible(bool(action_text))
+        if on_action is not None:
+            self.action.clicked.connect(on_action)
+        layout.addWidget(self.action, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def set_text(self, title: str, body: str) -> None:
+        self.title_label.setText(title)
+        self.body_label.setText(body)
+
+
+class OfflineBanner(QFrame):
+    """Thin shell banner shown while offline-first mode is active."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setVisible(False)
+        self.setStyleSheet(
+            f"OfflineBanner {{ background: rgba(251,191,36,0.10);"
+            f" border-bottom: 1px solid rgba(251,191,36,0.32); }}"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(28, 7, 26, 7)
+        layout.setSpacing(9)
+        layout.addWidget(StatusDot("amber"))
+        self.label = label(
+            "Offline-first mode is on — remote libraries and downloads are paused. "
+            "Your local library, playback and integrity scans are available.",
+            "muted",
+        )
+        layout.addWidget(self.label, 1)
+        self.action = QPushButton("Offline & Recovery")
+        self.action.setProperty("variant", "ghost")
+        self.action.setCursor(Qt.CursorShape.PointingHandCursor)
+        layout.addWidget(self.action)
+
+    def set_offline(self, enabled: bool, detail: str = "") -> None:
+        if detail:
+            self.label.setText(detail)
+        self.setVisible(bool(enabled))
 
 
 # ---------------------------------------------------------------------------

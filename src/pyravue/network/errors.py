@@ -15,6 +15,18 @@ class AuthError(PyravueNetworkError):
     """A peer is unknown, unapproved, or supplied a bad token."""
 
 
+class PermissionDeniedError(AuthError):
+    """A paired device is not allowed to use a specific permission scope."""
+
+    def __init__(self, scope: str, message: str = ""):
+        super().__init__(message or f"Device is not permitted to use the '{scope}' scope")
+        self.scope = scope
+
+
+class OfflineModeError(PyravueNetworkError):
+    """A network action was refused because offline-first mode is active."""
+
+
 class TransferError(PyravueNetworkError):
     """A transfer failed for a non-integrity reason."""
 

@@ -31,8 +31,11 @@ from ..network.manager import NetworkManager
 from . import theme
 from .async_utils import run_async
 from .pages import (
+    ActivityRecoveryPage,
+    AssistantPage,
     BrainPage,
     ContinueWatchingPage,
+    DevicePermissionsPage,
     DiscoverPage,
     DistributedStoragePage,
     HomePage,
@@ -42,12 +45,15 @@ from .pages import (
     NetworkMapPage,
     RemoteLibrariesPage,
     SettingsPage,
+    SmartSearchPage,
+    StorageIntegrityPage,
+    SubtitlesPage,
     TransfersPage,
     WatchOnDevicePage,
     WatchlistPage,
 )
 from .user_state import load_preference
-from .widgets import Avatar, StatusDot, icon_label, label
+from .widgets import Avatar, OfflineBanner, StatusDot, icon_label, label
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +63,7 @@ NAV_GROUPS = [
         [
             ("home", "Home", "home"),
             ("discover", "Discover", "compass"),
+            ("search", "Smart Search", "search"),
             ("library", "My Library", "library"),
             ("watchlist", "Watchlist", "bookmark"),
             ("continue", "Continue Watching", "play"),
@@ -71,16 +78,26 @@ NAV_GROUPS = [
             ("storage", "Distributed Storage", "storage"),
             ("transfers", "Transfers", "transfer"),
             ("health", "Network Health", "activity"),
+            ("recovery", "Activity & Recovery", "refresh"),
         ],
     ),
     (
         "INTELLIGENCE",
         [
             ("brain", "PYRAVUE Brain", "brain"),
+            ("assistant", "PYRAVUE Assistant", "sparkle"),
             ("cast", "Watch on Another Device", "cast"),
         ],
     ),
-    ("SYSTEM", [("settings", "Settings", "settings")]),
+    (
+        "SYSTEM",
+        [
+            ("settings", "Settings", "settings"),
+            ("subtitles", "Subtitles", "eye"),
+            ("permissions", "Device Permissions", "lock"),
+            ("integrity", "Storage Integrity", "shield"),
+        ],
+    ),
 ]
 
 
@@ -372,6 +389,9 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
         right_layout.addWidget(self._build_topbar())
+        self.offline_banner = OfflineBanner()
+        self.offline_banner.action.clicked.connect(lambda: self.go_to("settings"))
+        right_layout.addWidget(self.offline_banner)
 
         self.content_stack = QStackedWidget()
         self.content_stack.setObjectName("ContentStack")
@@ -455,6 +475,7 @@ class MainWindow(QMainWindow):
         page_types = {
             "home": HomePage,
             "discover": DiscoverPage,
+            "search": SmartSearchPage,
             "library": LibraryPage,
             "watchlist": WatchlistPage,
             "continue": ContinueWatchingPage,
@@ -464,14 +485,14 @@ class MainWindow(QMainWindow):
             "storage": DistributedStoragePage,
             "transfers": TransfersPage,
             "health": NetworkHealthPage,
+            "recovery": ActivityRecoveryPage,
             "brain": BrainPage,
+            "assistant": AssistantPage,
             "cast": WatchOnDevicePage,
             "settings": SettingsPage,
-        }
-        titles = {
-            key: text
-            for _group, items in NAV_GROUPS
-            for key, text, _icon in items
+            "subtitles": SubtitlesPage,
+            "permissions": DevicePermissionsPage,
+            "integrity": StorageIntegrityPage,
         }
         for group, items in NAV_GROUPS:
             for key, text, _icon in items:
@@ -579,8 +600,16 @@ class MainWindow(QMainWindow):
             "Your videos. Your devices. Your network.",
         )
 
+    def _refresh_offline_banner(self) -> None:
+        try:
+            enabled = bool(self.network.offline.enabled())
+        except Exception:  # noqa: BLE001
+            enabled = False
+        self.offline_banner.set_offline(enabled)
+
     def _refresh_shell(self) -> None:
         manager = self.network
+        self._refresh_offline_banner()
         if manager.started:
             self.sidebar.update_status(True, f"Online · :{manager.port}")
         else:

@@ -179,6 +179,7 @@ class PeerClient:
         transfers: Optional[TransferStore] = None,
         stop_event: Optional[asyncio.Event] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
+        on_transfer_created: Optional[Callable[[int], None]] = None,
         chunk_size: int = DOWNLOAD_CHUNK_SIZE,
     ) -> DownloadResult:
         """Download a peer video with HTTP Range resume and SHA-256 checks.
@@ -220,6 +221,8 @@ class PeerClient:
                 local_path=final_path,
                 part_path=part_path,
             )
+            if on_transfer_created is not None:
+                on_transfer_created(transfer_id)
 
         headers = self._auth_headers()
         if existing > 0:

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme
+from ...core.providers import PROVIDERS as DISCOVERY_PROVIDERS
 from ...network.manager import NetworkManager
 from ..async_utils import run_async, show_toast
 from ..user_state import get_continue_entries, toggle_watchlist
@@ -551,56 +552,6 @@ class HomePage(Page):
 # Discovery
 # ---------------------------------------------------------------------------
 
-DISCOVERY_PROVIDERS = [
-    {
-        "name": "Internet Archive",
-        "icon": "library",
-        "category": "Public Domain",
-        "description": "Feature films, ephemeral films and audio collections in the public domain.",
-        "tags": [("Public domain", "green"), ("Free to stream", "blue")],
-        "url": "https://archive.org/details/movies",
-    },
-    {
-        "name": "Library of Congress",
-        "icon": "shield",
-        "category": "Documentaries",
-        "description": "National film registry selections and historical moving-image collections.",
-        "tags": [("Public domain", "green"), ("External provider", "gray")],
-        "url": "https://www.loc.gov/film-and-videos/",
-    },
-    {
-        "name": "Wikimedia Commons",
-        "icon": "compass",
-        "category": "Educational",
-        "description": "Freely licensed video and animation contributed under open licences.",
-        "tags": [("Open licence", "violet"), ("Free to stream", "blue")],
-        "url": "https://commons.wikimedia.org/wiki/Category:Videos",
-    },
-    {
-        "name": "Open Culture",
-        "icon": "film",
-        "category": "Movies",
-        "description": "Curated index of free movies, documentaries and educational clips.",
-        "tags": [("External provider", "gray"), ("Rights not verified", "amber")],
-        "url": "https://www.openculture.com/freemoviesonline",
-    },
-    {
-        "name": "NASA Image & Video Library",
-        "icon": "sparkle",
-        "category": "Documentaries",
-        "description": "Official mission footage and educational material, mostly public domain.",
-        "tags": [("Public domain", "green"), ("Official provider", "blue")],
-        "url": "https://images.nasa.gov/",
-    },
-    {
-        "name": "Khan Academy",
-        "icon": "brain",
-        "category": "Educational",
-        "description": "Open educational videos; external streaming only, never ripped or re-hosted.",
-        "tags": [("Open licence", "violet"), ("Region may be restricted", "amber")],
-        "url": "https://www.khanacademy.org/",
-    },
-]
 
 
 class DiscoverPage(Page):

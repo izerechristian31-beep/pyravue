@@ -1,8 +1,8 @@
-"""Premium local sign-in / first-run account dialog."""
+"""Premium local welcome, sign-in and first-launch setup wizard."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -11,13 +11,15 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.auth import auth_service
+from ..core.config import config_service
 from . import theme
-from .widgets import IconTile, badge, label
+from .widgets import IconTile, ToggleSwitch, badge, label
 
 
 class BrandPanel(QFrame):
@@ -91,17 +93,35 @@ class BrandPanel(QFrame):
         layout.addWidget(label(f"{theme.STAGE} · v{theme.VERSION}", "dim"))
 
 
+def _frame_page() -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame()
+    frame.setStyleSheet(
+        "QFrame { background: #0B1220; border: 1px solid #1C2946; border-radius: 18px; }"
+    )
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(38, 32, 38, 30)
+    layout.setSpacing(14)
+    return frame, layout
+
+
 class AuthDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("PYRAVUE - Login / Sign Up")
+        self.setWindowTitle("PYRAVUE - Welcome")
         self.setMinimumSize(980, 620)
         self.resize(1040, 660)
         self.username = ""
         self._first_run = not auth_service.has_users()
         self._mode = "signup" if self._first_run else "login"
+        self._needs_setup = bool(
+            self._first_run and not config_service.get_json("setup_complete", False)
+        )
         self._build()
         self._apply_mode()
+        if self._first_run:
+            self.stack.setCurrentWidget(self.welcome_page)
+        else:
+            self.stack.setCurrentWidget(self.form_page)
 
     # ------------------------------------------------------------------
     def _build(self) -> None:
@@ -110,14 +130,92 @@ class AuthDialog(QDialog):
         root.setSpacing(18)
         root.addWidget(BrandPanel())
 
-        form_shell = QFrame()
-        form_shell.setStyleSheet(
-            "QFrame { background: #0B1220; border: 1px solid #1C2946; border-radius: 18px; }"
-        )
-        form_layout = QVBoxLayout(form_shell)
-        form_layout.setContentsMargins(38, 32, 38, 30)
-        form_layout.setSpacing(14)
+        self.stack = QStackedWidget()
+        self.welcome_page = self._build_welcome()
+        self.form_page, form_layout = _frame_page()
+        self._build_form(form_layout)
+        self.setup_page = self._build_setup()
+        self.stack.addWidget(self.welcome_page)
+        self.stack.addWidget(self.form_page)
+        self.stack.addWidget(self.setup_page)
+        root.addWidget(self.stack, 1)
 
+    # ------------------------------------------------------------------
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 18, 24, 18)
+        layout.setSpacing(14)
+
+        top = QHBoxLayout()
+        top.addWidget(label("FIRST LAUNCH", "dim"))
+        top.addStretch(1)
+        top.addWidget(badge("LOCAL ONLY", "violet"))
+        layout.addLayout(top)
+
+        layout.addWidget(label("Welcome to your private video network", "display"))
+        layout.addWidget(
+            label(
+                "PYRAVUE turns your own computers into a small, private video mesh. "
+                "Create a local account to protect this installation, then set up the "
+                "device name and network preferences.",
+                "body",
+                wrap=True,
+            )
+        )
+        layout.addSpacing(2)
+        for icon_name, title_text, body in (
+            ("user", "Local account", "Your password is hashed and stored only on this computer."),
+            ("wifi", "Nearby devices", "Pair with a PIN before anything is shared or downloaded."),
+            ("shield", "Honest by design", "No telemetry, no cloud AI, no DRM circumvention."),
+        ):
+            row = QHBoxLayout()
+            row.setSpacing(11)
+            row.addWidget(IconTile(icon_name, color=theme.primary(), size=34))
+            text = QVBoxLayout()
+            text.setSpacing(1)
+            text.addWidget(label(title_text, "h3"))
+            text.addWidget(label(body, "muted", wrap=True))
+            row.addLayout(text, 1)
+            layout.addLayout(row)
+        layout.addStretch(1)
+
+        start = QPushButton("Create local account")
+        start.setProperty("variant", "primary")
+        start.setMinimumHeight(44)
+        start.setCursor(Qt.CursorShape.PointingHandCursor)
+        start.clicked.connect(self._start_signup)
+        layout.addWidget(start)
+
+        signin = QPushButton("I already have an account")
+        signin.setProperty("variant", "outline")
+        signin.setMinimumHeight(40)
+        signin.setCursor(Qt.CursorShape.PointingHandCursor)
+        signin.clicked.connect(self._start_login)
+        layout.addWidget(signin)
+
+        layout.addWidget(
+            label(
+                "There is no remote account service, so passwords cannot be recovered. "
+                "Everything stays on this computer.",
+                "dim",
+                wrap=True,
+            )
+        )
+        return page
+
+    def _start_signup(self) -> None:
+        self._mode = "signup"
+        self._apply_mode()
+        self.stack.setCurrentWidget(self.form_page)
+
+    def _start_login(self) -> None:
+        self._mode = "login"
+        self._apply_mode()
+        self.stack.setCurrentWidget(self.form_page)
+
+    # ------------------------------------------------------------------
+    def _build_form(self, form_layout: QVBoxLayout) -> None:
         top = QHBoxLayout()
         top.addWidget(label("Welcome to your private video network", "dim"))
         top.addStretch(1)
@@ -210,7 +308,7 @@ class AuthDialog(QDialog):
         form_layout.addStretch(1)
 
         footer = QHBoxLayout()
-        footer.addWidget(label("Network setup can be skipped after signing in.", "dim"))
+        footer.addWidget(label("Network setup can be completed after signing in.", "dim"))
         footer.addStretch(1)
         cancel = QPushButton("Quit")
         cancel.setProperty("variant", "ghost")
@@ -218,7 +316,84 @@ class AuthDialog(QDialog):
         footer.addWidget(cancel)
         form_layout.addLayout(footer)
 
-        root.addWidget(form_shell, 1)
+    # ------------------------------------------------------------------
+    def _build_setup(self) -> QWidget:
+        page, layout = _frame_page()
+
+        top = QHBoxLayout()
+        top.addWidget(label("SETUP WIZARD", "dim"))
+        top.addStretch(1)
+        top.addWidget(badge("STEP 2 OF 2", "blue"))
+        layout.addLayout(top)
+
+        layout.addWidget(label("Set up this computer", "display"))
+        layout.addWidget(
+            label(
+                "Choose how this installation appears and whether it joins the local "
+                "network. Every option can be changed later in Settings.",
+                "muted",
+                wrap=True,
+            )
+        )
+
+        layout.addWidget(label("DEVICE NAME", "dim"))
+        self.device_name_input = QLineEdit(config_service.device_name())
+        self.device_name_input.setMinimumHeight(44)
+        self.device_name_input.setPlaceholderText("e.g. Studio PC")
+        layout.addWidget(self.device_name_input)
+
+        self.discovery_toggle = ToggleSwitch()
+        self.discovery_toggle.setChecked(config_service.discovery_enabled())
+        layout.addWidget(
+            self._toggle_row(
+                "Discover nearby devices",
+                "Advertise over mDNS so paired computers can find this device on your LAN.",
+                self.discovery_toggle,
+            )
+        )
+
+        self.setup_offline_toggle = ToggleSwitch()
+        self.setup_offline_toggle.setChecked(
+            bool(config_service.get_json("pref_offline_mode", False))
+        )
+        layout.addWidget(
+            self._toggle_row(
+                "Start in offline-first mode",
+                "Blocks remote libraries and downloads until you turn it off. Local "
+                "playback and the library keep working.",
+                self.setup_offline_toggle,
+            )
+        )
+
+        layout.addStretch(1)
+        finish = QPushButton("Finish setup")
+        finish.setProperty("variant", "primary")
+        finish.setMinimumHeight(44)
+        finish.setCursor(Qt.CursorShape.PointingHandCursor)
+        finish.clicked.connect(self._finish_setup)
+        layout.addWidget(finish)
+        layout.addWidget(
+            label(
+                "The peer server binds a local LAN interface only and is never exposed "
+                "to the public internet.",
+                "dim",
+                wrap=True,
+            )
+        )
+        return page
+
+    def _toggle_row(self, title: str, body: str, switch: ToggleSwitch) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(12)
+        text = QVBoxLayout()
+        text.setSpacing(1)
+        text.addWidget(label(title, "body"))
+        text.addWidget(label(body, "dim", wrap=True))
+        layout.addLayout(text, 1)
+        layout.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
 
     # ------------------------------------------------------------------
     def _on_tab(self, index: int) -> None:
@@ -291,8 +466,30 @@ class AuthDialog(QDialog):
 
         if auth_service.login(username, password):
             self.username = username
-            self.accept()
+            if self._needs_setup:
+                self._enter_setup()
+            else:
+                self.accept()
         else:
             self._show_error("Invalid username or password.")
             self.password_input.selectAll()
             self.password_input.setFocus()
+
+    def _enter_setup(self) -> None:
+        self.device_name_input.setText(config_service.device_name())
+        self.stack.setCurrentWidget(self.setup_page)
+        self.device_name_input.setFocus()
+        self.device_name_input.selectAll()
+
+    def _finish_setup(self) -> None:
+        name = self.device_name_input.text().strip()
+        if name:
+            config_service.set_setting("device_name", name)
+        config_service.set_setting(
+            "discovery_enabled", "1" if self.discovery_toggle.isChecked() else "0"
+        )
+        config_service.set_json(
+            "pref_offline_mode", bool(self.setup_offline_toggle.isChecked())
+        )
+        config_service.set_json("setup_complete", True)
+        self.accept()

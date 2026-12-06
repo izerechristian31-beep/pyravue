@@ -55,6 +55,12 @@ class NetworkHealthPage(Page):
         run.clicked.connect(self._diagnose)
         self.add_action(run)
 
+        recover = QPushButton("Run recovery")
+        recover.setProperty("variant", "outline")
+        recover.setIcon(theme.icon("refresh", theme.P.text_muted, 15))
+        recover.clicked.connect(self._recover)
+        self.add_action(recover)
+
         refresh = QPushButton("Refresh")
         refresh.setProperty("variant", "outline")
         refresh.clicked.connect(self.refresh)
@@ -343,6 +349,42 @@ class NetworkHealthPage(Page):
             self.refresh()
 
         run_async(job(), on_error=lambda exc: show_toast(self, f"Diagnostics failed: {exc}", "red"))
+
+    def _recover(self) -> None:
+        show_toast(self, "Restarting this computer's peer service…", "blue")
+
+        async def job():
+            return await self.manager.recover_network()
+
+        def failed(exc: Exception) -> None:
+            show_toast(self, f"Recovery failed: {exc}", "red")
+            self.refresh()
+
+        task = run_async(job(), on_error=failed)
+        if task is None:
+            show_toast(self, "Recovery needs the application event loop", "amber")
+            return
+        task.add_done_callback(self._recovery_finished)
+
+    def _recovery_finished(self, finished) -> None:
+        try:
+            result = finished.result()
+        except Exception:  # noqa: BLE001 - reported by run_async
+            self.refresh()
+            return
+        if isinstance(result, dict) and result.get("ok"):
+            show_toast(
+                self,
+                f"Peer service restarted on port {result.get('port')}",
+                "green",
+            )
+            window = self.window()
+            refresh = getattr(window, "_refresh_shell", None)
+            if callable(refresh):
+                refresh()
+        elif isinstance(result, dict):
+            show_toast(self, f"Recovery failed: {result.get('error')}", "red")
+        self.refresh()
 
 
 class BrainCanvas(QWidget):
@@ -725,8 +767,9 @@ class BrainPage(Page):
             self.net_layout.addLayout(row)
         self.net_layout.addWidget(
             label(
-                "Source selection and transfer recommendations are not automated yet; "
-                "the Brain will only suggest actions the app can actually perform.",
+                "Smart Source Switching ranks only the peers that actually answered, using "
+                "measured round-trip time. Open Transfers → Compare sources to run it; no "
+                "unmeasured device is ever shown as the fastest.",
                 "dim",
                 wrap=True,
             )

@@ -14,8 +14,8 @@ def app():
 def test_main_window(app):
     window = MainWindow()
     assert window.windowTitle() == "PYRAVUE - Intelligent Offline Video"
-    assert window.sidebar.count() == 14
-    assert window.content_stack.count() == 14
+    assert window.sidebar.count() == 20
+    assert window.content_stack.count() == 20
     window.go_to("library")
     assert window.content_stack.currentWidget() is window._pages["library"]
     window.close()

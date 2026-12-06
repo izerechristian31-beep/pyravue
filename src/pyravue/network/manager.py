@@ -7,14 +7,29 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+from ..core.assistant import LocalAssistant
+from ..core.audit import AuditLog
 from ..core.config import ConfigService
 from ..core.database import Database
+from ..core.integrity import StorageIntegrityScanner
 from ..core.library import VideoLibrary
+from ..core.offline import OfflineModeService
+from ..core.permissions import DevicePermissionStore
+from ..core.search import NaturalLanguageSearch
+from ..core.source_selection import rank_sources
+from ..core.subtitles import SubtitleManager
 from ..core.transfers import TransferStore
 from ..core.trust import TrustStore
 from .client import PeerClient
 from .discovery import DiscoveryService
-from .errors import AuthError, PairingError, PyravueNetworkError
+from .errors import (
+    AuthError,
+    DownloadInterrupted,
+    IntegrityError,
+    OfflineModeError,
+    PairingError,
+    PyravueNetworkError,
+)
 from .models import DownloadResult, PairingPin, PairingRequest, PeerEndpoint
 from .pairing import PairingManager
 from .security import detect_lan_ip, new_request_secret
@@ -43,6 +58,9 @@ class NetworkManager:
         library: Optional[VideoLibrary] = None,
         trust: Optional[TrustStore] = None,
         transfers: Optional[TransferStore] = None,
+        permissions: Optional[DevicePermissionStore] = None,
+        audit: Optional[AuditLog] = None,
+        offline: Optional[OfflineModeService] = None,
         bind_host: Optional[str] = None,
         port: Optional[int] = None,
         discovery_enabled: Optional[bool] = None,
@@ -52,6 +70,20 @@ class NetworkManager:
         self.library = library or VideoLibrary(database)
         self.trust = trust or TrustStore(database)
         self.transfers = transfers or TransferStore(database)
+        self.permission_store = permissions or DevicePermissionStore(database)
+        self.audit = audit or AuditLog(database)
+        self.offline = offline or OfflineModeService(database, config)
+        self.subtitles = SubtitleManager(database)
+        self.search_service = NaturalLanguageSearch(database, self.library)
+        self.integrity = StorageIntegrityScanner(database, self.library, self.audit)
+        self.assistant = LocalAssistant(
+            database,
+            self.library,
+            self.trust,
+            self.transfers,
+            config,
+            status_provider=self._assistant_status,
+        )
         self.device_id = config.device_id()
         self.device_name = config.device_name()
         self.bind_host = bind_host if bind_host is not None else config.bind_host()
@@ -65,6 +97,8 @@ class NetworkManager:
             library=self.library,
             trust=self.trust,
             pairing=PairingManager(self.trust),
+            permissions=self.permission_store,
+            audit=self.audit,
             host=self.bind_host,
             port=self.port,
         )
@@ -75,6 +109,7 @@ class NetworkManager:
         self._manual_peers: dict[str, PeerEndpoint] = {}
         self._clients: dict[str, PeerClient] = {}
         self._attempts: dict[str, PairingAttempt] = {}
+        self._download_stops: dict[int, asyncio.Event] = {}
 
     @classmethod
     def from_defaults(cls) -> "NetworkManager":
@@ -211,16 +246,37 @@ class NetworkManager:
     # Pairing
     # ------------------------------------------------------------------
     def create_pairing_pin(self) -> PairingPin:
-        return self.server.pairing.create_pin()
+        pin = self.server.pairing.create_pin()
+        self.audit.record(
+            "pairing",
+            "Pairing PIN created",
+            "Single-use PIN valid for five minutes",
+            "info",
+        )
+        return pin
 
     def pending_pairings(self) -> list[PairingRequest]:
         return self.server.pairing.list_pending()
 
     def approve_pairing(self, request_id: str) -> PairingRequest:
-        return self.server.pairing.approve(request_id)
+        request = self.server.pairing.approve(request_id)
+        self.audit.record(
+            "pairing",
+            "Device approved",
+            f"{request.device_name} ({request.device_id})",
+            "success",
+        )
+        return request
 
     def deny_pairing(self, request_id: str) -> PairingRequest:
-        return self.server.pairing.deny(request_id)
+        request = self.server.pairing.deny(request_id)
+        self.audit.record(
+            "pairing",
+            "Pairing denied",
+            f"{request.device_name} ({request.device_id})",
+            "warning",
+        )
+        return request
 
     async def pair_with_peer(self, peer: PeerEndpoint, pin: str) -> PairingAttempt:
         if not self.started:
@@ -320,6 +376,11 @@ class NetworkManager:
         return client
 
     async def remote_videos(self, peer: PeerEndpoint) -> list[dict]:
+        if self.offline.enabled():
+            raise OfflineModeError(
+                "Offline-first mode is active. Turn it off in Settings → Offline & Recovery "
+                "to browse remote libraries."
+            )
         client = self._client_for(peer)
         return await client.list_videos()
 
@@ -331,14 +392,353 @@ class NetworkManager:
         stop_event: Optional[asyncio.Event] = None,
         on_progress=None,
     ) -> DownloadResult:
+        if self.offline.enabled():
+            raise OfflineModeError(
+                "Offline-first mode is active. The request was not started; "
+                "you can queue it from Remote Libraries or disable offline mode."
+            )
         client = self._client_for(peer)
-        return await client.download_video(
-            video,
-            self.config.download_dir(),
-            transfers=self.transfers,
-            stop_event=stop_event,
-            on_progress=on_progress,
+        stop = stop_event or asyncio.Event()
+        title = str(video.get("title") or video.get("filename") or "video")
+
+        def on_created(transfer_id: int) -> None:
+            self._download_stops[int(transfer_id)] = stop
+
+        self.audit.record(
+            "transfer",
+            "Download started",
+            f"{title} from {peer.device_name}",
+            "info",
         )
+        try:
+            result = await client.download_video(
+                video,
+                self.config.download_dir(),
+                transfers=self.transfers,
+                stop_event=stop,
+                on_progress=on_progress,
+                on_transfer_created=on_created,
+            )
+        except DownloadInterrupted as exc:
+            self.audit.record(
+                "transfer",
+                "Download paused",
+                f"{title} at {exc.bytes_downloaded} bytes; resume is available",
+                "warning",
+            )
+            raise
+        except IntegrityError as exc:
+            self.audit.record(
+                "transfer",
+                "Integrity check failed",
+                f"{title}: {exc}",
+                "error",
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - re-raised after audit
+            self.audit.record(
+                "transfer",
+                "Download failed",
+                f"{title}: {exc}",
+                "error",
+            )
+            raise
+        else:
+            self.audit.record(
+                "transfer",
+                "Download verified",
+                f"{title} · {result.bytes_downloaded} bytes",
+                "success",
+            )
+            return result
+        finally:
+            for transfer_id, event in list(self._download_stops.items()):
+                if event is stop:
+                    self._download_stops.pop(transfer_id, None)
+
+    def pause_transfer(self, transfer_id: int) -> bool:
+        """Request a clean pause for an active transfer."""
+
+        event = self._download_stops.get(int(transfer_id))
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    def transfer_peer(self, peer_device_id: str) -> Optional[PeerEndpoint]:
+        row = self.trust.get(peer_device_id)
+        if not row or not row.get("approved") or not row.get("host") or not row.get("port"):
+            return None
+        return PeerEndpoint(
+            device_id=peer_device_id,
+            device_name=str(row.get("device_name") or peer_device_id),
+            host=str(row["host"]),
+            port=int(row["port"]),
+            source="trusted",
+        )
+
+    async def resume_transfer(self, transfer_id: int) -> DownloadResult:
+        """Resume an interrupted transfer using the retained ``.part`` file."""
+
+        if self.offline.enabled():
+            raise OfflineModeError(
+                "Offline-first mode is active. Resume is unavailable until it is disabled."
+            )
+        transfer = self.transfers.get(int(transfer_id))
+        if transfer is None:
+            raise PyravueNetworkError("Transfer record no longer exists")
+        status = str(transfer.get("status") or "")
+        if status not in {"interrupted", "failed", "queued"}:
+            raise PyravueNetworkError(
+                f"Transfer status '{status}' cannot be resumed from here"
+            )
+        peer = self.transfer_peer(str(transfer.get("peer_device_id") or ""))
+        if peer is None:
+            raise AuthError(
+                "The source device is no longer trusted. Pair with it again to resume."
+            )
+        videos = await self.remote_videos(peer)
+        try:
+            video_id = int(transfer.get("video_id") or 0)
+        except (TypeError, ValueError):
+            video_id = 0
+        video = next(
+            (item for item in videos if int(item.get("id") or 0) == video_id), None
+        )
+        if video is None:
+            raise PyravueNetworkError(
+                "The peer no longer shares this title, so it cannot be resumed."
+            )
+        return await self.download_video(peer, video)
+
+    async def find_sources(
+        self,
+        title: str = "",
+        *,
+        timeout: float = 4.0,
+    ) -> list[dict]:
+        """Measure trusted peers and rank them with the real results only.
+
+        Each peer is asked for its shareable catalogue and the elapsed time is
+        recorded. Devices that do not answer are returned with an error and no
+        latency; they are never presented as the fastest source.
+        """
+
+        if self.offline.enabled():
+            raise OfflineModeError(
+                "Offline-first mode is active. Source comparison needs the LAN."
+            )
+        needle = (title or "").strip().lower()
+        rows = self.trust.list_approved()
+        sources: list[dict] = []
+
+        async def probe(row: dict) -> dict:
+            peer = PeerEndpoint(
+                device_id=str(row["device_id"]),
+                device_name=str(row.get("device_name") or row["device_id"]),
+                host=str(row.get("host") or ""),
+                port=int(row.get("port") or 0),
+                source="trusted",
+            )
+            if not peer.host or not peer.port:
+                return {
+                    "device_id": peer.device_id,
+                    "device_name": peer.device_name,
+                    "peer": peer,
+                    "matched": False,
+                    "match_count": 0,
+                    "latency_ms": None,
+                    "error": "No stored address",
+                }
+            started = time.monotonic()
+            try:
+                videos = await asyncio.wait_for(self.remote_videos(peer), timeout=timeout)
+            except Exception as exc:  # noqa: BLE001 - each peer is independent
+                return {
+                    "device_id": peer.device_id,
+                    "device_name": peer.device_name,
+                    "peer": peer,
+                    "matched": False,
+                    "match_count": 0,
+                    "latency_ms": None,
+                    "error": str(exc),
+                }
+            latency_ms = (time.monotonic() - started) * 1000.0
+            matches = [
+                video
+                for video in videos
+                if not needle
+                or needle
+                in " ".join(
+                    str(video.get(key) or "")
+                    for key in ("title", "filename", "rights_label")
+                ).lower()
+            ]
+            return {
+                "device_id": peer.device_id,
+                "device_name": peer.device_name,
+                "peer": peer,
+                "matched": bool(matches) if needle else bool(videos),
+                "match_count": len(matches),
+                "latency_ms": latency_ms,
+                "error": None,
+                "sample": (matches[0].get("title") if matches else None),
+            }
+
+        if rows:
+            sources = list(
+                await asyncio.gather(*(probe(row) for row in rows))
+            )
+        ranked = rank_sources(sources)
+        self.audit.record(
+            "source_selection",
+            "Source comparison complete",
+            f"{len(ranked)} trusted device(s) probed"
+            + (f" for “{title}”" if title else "")
+            + (
+                f"; fastest measured: {ranked[0]['device_name']} "
+                f"({ranked[0]['latency_ms']:.0f} ms)"
+                if ranked and ranked[0].get("latency_ms") is not None
+                else "; no measured source"
+            ),
+            "info" if any(item.get("latency_ms") is not None for item in ranked) else "warning",
+        )
+        return ranked
+
+    async def recover_network(self) -> dict:
+        """Restart the local peer service and clear stale clients.
+
+        Recovery only acts on this device. It never reboots routers, changes
+        firewall rules, or claims to heal a network it cannot measure.
+        """
+
+        steps: list[str] = []
+        try:
+            for client in list(self._clients.values()):
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._clients.clear()
+            steps.append("Closed stale peer connections")
+            if self.discovery is not None:
+                try:
+                    await asyncio.to_thread(self.discovery.stop)
+                except Exception:  # noqa: BLE001
+                    pass
+                self.discovery = None
+                steps.append("Stopped mDNS discovery")
+            await self.server.stop()
+            self.started = False
+            steps.append("Stopped peer server")
+            port = await self.start()
+            steps.append(f"Restarted peer server on port {port}")
+            self.last_notice = "Network auto-recovery completed"
+            self.audit.record(
+                "network",
+                "Network auto-recovery completed",
+                " · ".join(steps),
+                "success",
+            )
+            return {"ok": True, "steps": steps, "port": port, "error": None}
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"Network recovery failed: {exc}"
+            self.audit.record(
+                "network",
+                "Network auto-recovery failed",
+                f"{exc} · steps: {' · '.join(steps) or 'none'}",
+                "error",
+            )
+            return {"ok": False, "steps": steps, "port": self.port, "error": str(exc)}
+
+    def permission_for(self, device_id: str) -> dict[str, bool]:
+        return self.permission_store.get(device_id)
+
+    def set_permission(self, device_id: str, scope: str, allowed: bool) -> None:
+        self.permission_store.set(device_id, scope, allowed)
+        self.audit.record(
+            "permissions",
+            "Permission updated",
+            f"{device_id}: {scope} {'enabled' if allowed else 'disabled'}",
+            "info",
+        )
+
+    def revoke_device(self, device_id: str) -> None:
+        for transfer_id, event in list(self._download_stops.items()):
+            event.set()
+        self.trust.revoke(device_id)
+        self.permission_store.clear(device_id)
+        client = self._clients.pop(device_id, None)
+        if client is not None:
+            try:
+                asyncio.get_running_loop().create_task(client.close())
+            except RuntimeError:
+                pass
+        self.audit.record(
+            "pairing",
+            "Device access revoked",
+            f"{device_id}; permissions cleared",
+            "warning",
+        )
+
+    def queue_download(self, peer: PeerEndpoint, video: dict) -> int:
+        queue_id = self.offline.queue(
+            "download",
+            {
+                "peer": {
+                    "device_id": peer.device_id,
+                    "device_name": peer.device_name,
+                    "host": peer.host,
+                    "port": peer.port,
+                },
+                "video": video,
+            },
+        )
+        self.audit.record(
+            "offline",
+            "Download queued",
+            f"{video.get('title') or video.get('id')} from {peer.device_name}",
+            "info",
+        )
+        return queue_id
+
+    async def process_offline_queue(self) -> dict:
+        if self.offline.enabled():
+            raise OfflineModeError(
+                "Disable offline-first mode before processing the queue."
+            )
+
+        async def handler(kind: str, payload: dict) -> None:
+            if kind != "download":
+                raise ValueError(f"Unsupported queued action: {kind}")
+            peer_data = dict(payload.get("peer") or {})
+            video = payload.get("video")
+            if not isinstance(video, dict) or not peer_data.get("host"):
+                raise ValueError("Queued download is missing its source details")
+            peer = PeerEndpoint(
+                device_id=str(peer_data.get("device_id") or ""),
+                device_name=str(peer_data.get("device_name") or "trusted device"),
+                host=str(peer_data["host"]),
+                port=int(peer_data.get("port") or 0),
+                source="trusted",
+            )
+            await self.download_video(peer, video)
+
+        result = await self.offline.process(handler)
+        self.audit.record(
+            "offline",
+            "Offline queue processed",
+            f"{result['completed']} completed · {result['failed']} failed",
+            "success" if not result["failed"] else "warning",
+        )
+        return result
+
+    def _assistant_status(self) -> dict:
+        return {
+            "started": self.started,
+            "port": self.port,
+            "peers": len(self.discovery.list_peers()) if self.discovery else 0,
+        }
 
     # ------------------------------------------------------------------
     # UI helpers
